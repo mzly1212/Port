@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-regression_test.py — refactor 版回归测试
+regression_test.py — 感知过滤与轨迹平滑回归测试
 覆盖历史全部优化用例 + 缝合基线新用例。运行:
     python regression_test.py
 """

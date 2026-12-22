@@ -151,11 +151,18 @@ class ReplaySender:
 
     def send_all(self):
         """主循环：发送指定范围内的所有记录"""
+        targets = Config.WEB_TARGETS
+        if not targets:
+            print("❌ TCP 连接失败：请在 config.py 的 WEB_TARGETS 中配置回放目标")
+            return
+
+        ip, port = targets[0]
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
-            sock.connect((Config.TCP_WEB_IP, Config.TCP_WEB_PORT))
-            print(f"🔗 已连接前端服务器 {Config.TCP_WEB_IP}:{Config.TCP_WEB_PORT}")
+            sock.connect((ip, port))
+            print(f"🔗 已连接前端服务器 {ip}:{port}")
         except Exception as e:
+            sock.close()
             print(f"❌ TCP 连接失败: {e}")
             return
 

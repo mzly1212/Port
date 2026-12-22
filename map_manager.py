@@ -213,6 +213,7 @@ class MapManager:
                 # 兼容会车错乱或者正常倒车的情况(角度差接近 180 度)
                 effective_angle_diff = min(angle_diff, 180 - angle_diff)
 
+
                 # [Fix: 航向角瞬时噪点豁免机制]
                 # 默认最大允许 90 度偏差。
                 angle_threshold = 90.0

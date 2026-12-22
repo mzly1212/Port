@@ -18,32 +18,20 @@
 ### 数据流总览
 
 ```
-┌─────────────────┐   UDP :10001    ┌──────────────────────────────────────┐
-│  星云互联感知设备  │ ───────────────> │                                      │
-└─────────────────┘                 │   三个入口 (任选其一, 同机互斥)          │
-                                    │                                      │
-┌─────────────────┐   UDP :10011    │  main.py        算法版 (原版)          │
-│  第三方数据源      │ ───────────────> │  refactor/      重构版 (主力开发)      │
-└─────────────────┘  (固定设施专用)    │  main_raw.py    纯透传对比版           │
-                                    │                                      │
-                                    │  selectors 单线程多路复用收包           │
-                                    │         │                            │
-                                    │         ▼                            │
-                                    │  input_adapter  8B头+Protobuf 解析    │
-                                    │         │                            │
-                                    │         ▼                            │
-                                    │  LaneQueueTracker 六阶段流水线         │
-                                    │  (缝合/去重/推演/设施锚定/航向仲裁)      │
-                                    │         │                            │
-                                    │         ▼                            │
-                                    │  output_adapter ITC V1.20 组包        │
-                                    │         │                            │
-                                    └─────────┼──────────────────────────────┘
-                                              │ TCP :7098 (断线自动重连)
-                                              ▼
-                                    ┌─────────────────┐
-                                    │   前端大屏/ITC    │
-                                    └─────────────────┘
+星云互联 ── UDP 10001 ──┐
+                         ├── main.py（selectors 单线程多路复用）
+第三方   ── UDP 10011 ──┘            │
+                                     ▼
+                         input_adapter（Protobuf 解包和坐标投影）
+                                     │
+                                     ▼
+                         LaneQueueTracker（六阶段跟踪流水线）
+                                     │
+                                     ▼
+                         output_adapter（ITC V1.20 组包）
+                                     │
+                                     ▼
+                         WebSender（TCP 多目标推送、断线重连）
 ```
 
 ### 双数据源设计
@@ -55,18 +43,7 @@
 
 两路数据通过 `selectors` **单线程多路复用**串行喂引擎——跟踪器的 `active_vehicles` 等共享状态无锁，多线程并发处理会有线程安全问题，事件循环结构上杜绝竞态。
 
-### 三个入口版本
-
-| 入口 | 用途 | 算法处理 | 多源合并方式 |
-|---|---|---|---|
-| `main.py` | 原版算法部署 | ✅ | 交错喂帧（跟踪器天然合并） |
-| `refactor/main.py` | **重构版（主力开发）** | ✅ | 同上 |
-| `main_raw.py` | 纯透传对比基准 | ❌ 原样透传 | `SourceMerger` 帧合并 |
-
-⚠️ 三个入口都绑定 10001 + 10011 双端口，**同一台机器同时只能运行一个**，否则第二个启动会报端口占用。
-
-- 算法版：跟踪器内目标跨帧存活，每帧输出含全部目标，天然"合并"两路数据。
-- 透传版：无跟踪状态，若每帧只透传单源目标，前端会以两源交替频率闪烁——因此用 `SourceMerger` 缓存各源最近一帧目标，收到任意源新帧时合并所有新鲜源（1 秒超时剔除）合成一帧下发。
+跟踪器维护跨帧存活的目标。任一路收到有效帧时，输出包含两路数据中当前存活且满足输出条件的目标。
 
 ---
 
@@ -74,43 +51,33 @@
 
 ```
 Port/
-├── main.py                  # 算法版入口 (原版)
-├── main_raw.py              # 纯透传版入口 (对比基准)
-├── config.py                # 原版全局配置 (端口/投影/区域/车道起止)
-├── data.py                  # @dataclass 数据结构: RawVehicle / ProcessedVehicle / RawFrame / ProcessedFrame
-├── input_adapter.py         # 输入适配层: 解析星云 UDP 报文 (8B头 + Protobuf)
-├── output_adapter.py        # 输出适配层: ITC V1.20 协议 0x11 指令组包 (算法版)
-├── output_adapter_raw.py    # 输出适配层 (透传版)
-├── smooth_engine.py         # 平滑引擎调度器: 桥接数据流与核心跟踪算法
-├── lane_tracker.py          # 核心算法层 (原版): VehicleState + LaneQueueTracker
-├── map_manager.py           # 地图层: GeoJSON 解析 / 车道匹配 / 横向偏移 / 区域管理
-├── pb2.py                   # protobuf 生成模块
-├── replay_sender.py         # 回放工具: 将落盘 jsonl 重发给前端
-│
-├── refactor/                # ★ 重构版 (主力开发, 与原版功能同步)
-│   ├── main.py              # 入口 (多路复用 + TCP 重连 + 双源落盘)
-│   ├── config.py            # 配置 (与原版结构一致)
-│   ├── lane_tracker.py      # 六阶段流水线编排器
-│   ├── vehicle_state.py     # 单车状态 (纯状态 + 滤波拆分)
-│   ├── tracker_params.py    # ★ 全部可调参数唯一权威来源 (现场调优只改这里)
-│   ├── regression_test.py   # 回归测试 T1~T15
-│   └── ...                  # 其余文件与根目录同名文件职责一致
-│
-├── map/                     # 地图数据 (只读, GeoJSON 车道线 + 区域)
-│   ├── 1-5.geojson          # 主车道图 (refactor 直接引用根目录, 不复制)
+├── main.py                  # 服务入口，负责双源 UDP 接收和可选落盘
+├── config.py                # 地图路径、投影、业务区域和网络配置
+├── data.py                  # 原始与处理后的帧及目标结构
+├── input_adapter.py         # UDP 报文解析和坐标投影
+├── output_adapter.py        # ITC V1.20 协议 0x11 组包
+├── web_sender.py            # TCP 多前端推送和重连
+├── smooth_engine.py         # 将原始帧交给跟踪器并返回处理结果
+├── lane_tracker.py          # 六阶段跟踪流水线
+├── vehicle_state.py         # 单车状态和测量滤波
+├── tracker_params.py        # 跟踪参数与角度计算
+├── map_manager.py           # GeoJSON 解析、车道匹配和区域管理
+├── pb2.py                   # Protobuf 生成模块
+├── regression_test.py       # 回归测试 T1~T15
+├── replay_sender.py         # 将落盘的 JSONL 数据回放给前端
+├── map/                     # GeoJSON 车道和区域数据
+│   ├── 1-5.geojson          # 运行时使用的主车道图
 │   └── area.geojson
-├── utils/                   # 辅助工具 (车道拆分/可视化等)
-├── backup/                  # lane_tracker 历史版本备份
-└── logs/                    # 运行日志 + 落盘数据
+├── utils/                   # 车道拆分和可视化等辅助工具
+├── idea/                    # 早期设计记录
+└── logs/                    # 服务运行时生成的日志和落盘数据
 ```
-
-**版本策略**：重构版是主力开发版本，所有算法修复先落在 `refactor/`，再同步到原版根目录（两版算法行为保持一致）。地图数据只读引用根目录 `map/`，避免多份拷贝不一致。
 
 ---
 
 ## 🔬 核心算法机制
 
-### 1. 六阶段处理流水线（refactor 版架构）
+### 1. 六阶段处理流水线
 
 每帧按序执行，各阶段职责单一：
 
@@ -224,7 +191,7 @@ ENABLE_THIRDPARTY_INPUT = True  # 第三方数据源开关
 UDP_THIRDPARTY_PORT = 10011     # 第三方（固定设施专用）
 ```
 
-报文格式（两源相同）：`4B Magic(0xdadbdcdc) + 1B 数据类型(0x01) + 1B 感知类型(0x07) + 2B 长度(大端) + Protobuf PerceptronSet`
+两路 UDP 使用相同的报文格式。`4B Magic(0xdadbdcdd) + 1B 数据类型(0x01) + 1B 感知类型(0x07) + 2B 长度(大端) + Protobuf PerceptronSet`
 
 ### 输出（TCP 多目标推送，断线自动重连）
 
@@ -238,11 +205,11 @@ WEB_SEND_TIMEOUT = 2.0          # 发送/连接超时(秒)
 WEB_RECONNECT_INTERVAL = 5.0    # 断线重连尝试间隔(秒)
 ```
 
-多目标推送（`web_sender.py` 的 `WebSender`，三个入口共用）：
+`web_sender.py` 中的 `WebSender` 管理各前端连接。
 
 | 场景 | 行为 |
 |---|---|
-| 启动时某前端未就绪 | 该目标单次尝试失败后进入周期重连，**不阻塞程序启动与其他目标** |
+| 启动时某前端未就绪 | 每个目标先尝试连接一次，单次连接受超时限制，失败后在后续发送时按间隔重连 |
 | 某前端断开（Broken pipe） | 仅关闭该目标的死连接，其余目标照常收数；每 5 秒重连该目标 |
 | **半死前端**（TCP 活着但应用不读） | `sendall` 2 秒超时即断开重建——防主循环冻结导致 UDP 缓冲撑爆静默丢包（历史生产事故模式） |
 
@@ -260,7 +227,7 @@ WEB_RECONNECT_INTERVAL = 5.0    # 断线重连尝试间隔(秒)
 
 ---
 
-## ⚙️ 参数调优指南（refactor/tracker_params.py）
+## ⚙️ 参数调优指南（tracker_params.py）
 
 **现场调优只改这一个文件**。参数按处理层分组，组间耦合关系已在文件头注明。关键参数速查：
 
@@ -328,7 +295,7 @@ WEB_RECONNECT_INTERVAL = 5.0    # 断线重连尝试间隔(秒)
 
 ## ✅ 回归测试
 
-重构版自带 15 组回归用例（`refactor/regression_test.py`），覆盖全部历史修复：
+`regression_test.py` 包含 15 组回归用例。
 
 | 用例 | 验证内容 |
 |---|---|
@@ -347,19 +314,17 @@ WEB_RECONNECT_INTERVAL = 5.0    # 断线重连尝试间隔(秒)
 | T14 | 固定设施不去重不缝合（密集舱盖板全部存活，位姿钉锚） |
 | T15 | 设施低频刷新节流（窗口内位姿纹丝不动，满 1 分钟才刷新） |
 
-运行方式（需 CAR 虚拟环境，依赖 pyproj/shapely）：
+在项目根目录运行，环境需安装 `numpy`、`pyproj` 和 `shapely`。
 
 ```bash
-cd refactor
-D:\anaconda\envs\CAR\python.exe regression_test.py
-# 预期输出: ========== 结果: 32 PASS / 0 FAIL ==========
+python regression_test.py
 ```
 
 ---
 
 ## 🔧 回放工具
 
-`replay_sender.py` 将落盘的 `replay_data.jsonl` 按原始节奏重发给前端，用于问题复现与效果对比：
+`replay_sender.py` 读取 `logs/replay_data.jsonl`，按原始节奏向 `WEB_TARGETS` 中的第一个前端重发，用于问题复现与效果对比。
 
 ```bash
 python replay_sender.py --mode fixed --speed 1.0 --loop          # 回放修复后数据
@@ -372,26 +337,15 @@ python replay_sender.py --mode raw --speed 2.0 --start -500      # 2倍速回放
 
 ## 🚀 部署运行
 
-```bash
-# 环境: Python 3.8+ (生产使用 CAR conda 环境)
+在项目根目录启动。当前 CAR 环境的 Protobuf 6 需要启用 Python 解析后端以加载 `pb2.py`。
+
+```powershell
 conda activate CAR
-
-# 方式一: 重构版 (推荐)
-cd refactor && python main.py
-
-# 方式二: 原版算法
+$env:PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION = 'python'
 python main.py
-
-# 方式三: 纯透传对比 (排查上游数据质量)
-python main_raw.py
 ```
 
-启动前置检查：
-
-1. 前端 TCP（10.28.49.196:7098）不必先启动——引擎会阻塞重试直至连上
-2. UDP 10001/10011 端口未被占用（同机只能跑一个入口）
-3. 地图文件 `map/1-5.geojson` 存在
-4. 若 protobuf 报 Descriptors 错误：设 `PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python` 或降级 protobuf<4
+启动前确认 `map/1-5.geojson` 存在、配置的 UDP 监听端口可用，且 `WEB_TARGETS` 已填写。前端可以稍后启动，服务会在收到新帧时按配置间隔重连。
 
 ---
 
